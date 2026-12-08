@@ -34,7 +34,7 @@ cat <<EOF > /app/server.json
       "family": "vieneu_v3_turbo",
       "path": "/app/models/VieNeu-TTS-v3-Turbo/model.gguf",
       "task": "tts",
-      "mode": "offline",
+      "mode": "streaming",
       "default_request_options": {
         "reference_codes_file": "/app/voices/minh_quan_pro/ref_codes.txt",
         "speaker_embedding_file": "/app/voices/minh_quan_pro/speaker.emb.txt",

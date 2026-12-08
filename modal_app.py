@@ -1,10 +1,15 @@
+import array
 import functools
+import io
 import json
 import os
 import re
+import struct
 import subprocess
+import sys
 import time
 import urllib.request
+import wave
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -13,7 +18,190 @@ import modal
 # Mặc định False để hỗ trợ CORS * từ trình duyệt web (OPTIONS preflight không bị chặn ở tầng Modal Proxy Auth)
 REQUIRE_PROXY_AUTH = os.environ.get("MODAL_REQUIRE_PROXY_AUTH", "false").lower() in ("true", "1", "yes")
 MODAL_SECRET_NAME = os.environ.get("MODAL_SECRET_NAME", "").strip()
+FORCE_REBUILD_IMAGE = os.environ.get("MODAL_FORCE_BUILD", "false").lower() in ("true", "1", "yes")
+AUDIOCPP_IMAGE = os.environ.get("AUDIOCPP_IMAGE", "ghcr.io/0xshug0/audio.cpp:full-cpu")
 _modal_secrets = [modal.Secret.from_name(MODAL_SECRET_NAME)] if MODAL_SECRET_NAME else []
+
+BACKEND_PCM_SR = 48000
+BACKEND_PCM_CHANNELS = 2
+BACKEND_PCM_BYTES_PER_SEC = BACKEND_PCM_SR * BACKEND_PCM_CHANNELS * 2
+
+
+class StreamPcmConverter:
+    """Chuyển đổi luồng s16le PCM từ audio.cpp (48kHz stereo) sang target_sr/target_channels."""
+
+    def __init__(
+        self,
+        target_sr: int = 24000,
+        target_channels: int = 1,
+        src_sr: int = BACKEND_PCM_SR,
+        src_channels: int = BACKEND_PCM_CHANNELS,
+    ):
+        self.target_sr = target_sr
+        self.target_channels = target_channels
+        self.src_sr = src_sr
+        self.src_channels = src_channels
+        self._buf = bytearray()
+        self._pos = 0.0
+        self._last_frame: list[int] = []
+        self._has_last = False
+
+    def process(self, chunk: bytes) -> bytes:
+        if chunk:
+            self._buf.extend(chunk)
+        in_frame_bytes = self.src_channels * 2
+
+        if self.target_sr == self.src_sr and self.target_channels == self.src_channels:
+            usable = (len(self._buf) // in_frame_bytes) * in_frame_bytes
+            if usable == 0:
+                return b""
+            out_bytes = bytes(self._buf[:usable])
+            del self._buf[:usable]
+            return out_bytes
+
+        if self.target_channels == 1 and self.src_channels == 2 and self.src_sr % self.target_sr == 0:
+            factor = self.src_sr // self.target_sr
+            block_bytes = factor * in_frame_bytes
+            usable = (len(self._buf) // block_bytes) * block_bytes
+            if usable == 0:
+                return b""
+            raw = bytes(self._buf[:usable])
+            del self._buf[:usable]
+            arr = array.array("h")
+            arr.frombytes(raw)
+            if sys.byteorder != "little":
+                arr.byteswap()
+            if factor == 1:
+                out_arr = array.array("h", ((arr[i] + arr[i + 1]) >> 1 for i in range(0, len(arr), 2)))
+            elif factor == 2:
+                out_arr = array.array(
+                    "h",
+                    ((arr[i] + arr[i + 1] + arr[i + 2] + arr[i + 3]) >> 2 for i in range(0, len(arr), 4)),
+                )
+            else:
+                step = 2 * factor
+                out_arr = array.array(
+                    "h",
+                    (sum(arr[i : i + step]) // step for i in range(0, len(arr), step)),
+                )
+            if sys.byteorder != "little":
+                out_arr.byteswap()
+            return out_arr.tobytes()
+
+        usable = (len(self._buf) // in_frame_bytes) * in_frame_bytes
+        if usable == 0:
+            return b""
+        raw = bytes(self._buf[:usable])
+        del self._buf[:usable]
+        arr = array.array("h")
+        arr.frombytes(raw)
+        if sys.byteorder != "little":
+            arr.byteswap()
+
+        if self.src_channels == 2 and self.target_channels == 1:
+            frames = [(arr[i] + arr[i + 1]) >> 1 for i in range(0, len(arr), 2)]
+            out_ch = 1
+        else:
+            frames = list(arr)
+            out_ch = self.src_channels
+
+        n_in = len(frames) // out_ch
+        if n_in == 0:
+            return b""
+
+        if self._has_last:
+            combined = self._last_frame + frames
+            total_frames = n_in + 1
+        else:
+            combined = frames
+            total_frames = n_in
+
+        step_ratio = self.src_sr / float(self.target_sr)
+        out_samples: list[int] = []
+        while self._pos < total_frames - 1:
+            idx = int(self._pos)
+            frac = self._pos - idx
+            base0 = idx * out_ch
+            base1 = base0 + out_ch
+            for c in range(out_ch):
+                val = int(round(combined[base0 + c] * (1.0 - frac) + combined[base1 + c] * frac))
+                if val < -32768:
+                    val = -32768
+                elif val > 32767:
+                    val = 32767
+                out_samples.append(val)
+            self._pos += step_ratio
+
+        self._pos -= total_frames - 1
+        self._last_frame = frames[-out_ch:]
+        self._has_last = True
+
+        out_arr = array.array("h", out_samples)
+        if sys.byteorder != "little":
+            out_arr.byteswap()
+        return out_arr.tobytes()
+
+
+def make_streaming_wav_header(
+    sample_rate: int = BACKEND_PCM_SR,
+    channels: int = BACKEND_PCM_CHANNELS,
+    bits_per_sample: int = 16,
+) -> bytes:
+    """Tạo header WAV 44-byte với kích thước 0xFFFFFFFF cho HTTP streaming."""
+    byte_rate = sample_rate * channels * (bits_per_sample // 8)
+    block_align = channels * (bits_per_sample // 8)
+    return struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        0xFFFFFFFF,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        channels,
+        sample_rate,
+        byte_rate,
+        block_align,
+        bits_per_sample,
+        b"data",
+        0xFFFFFFFF,
+    )
+
+
+def get_wav_duration_seconds(wav_bytes: bytes) -> float:
+    """Đọc thời lượng WAV (giây) từ header."""
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as w:
+            sr = w.getframerate()
+            return w.getnframes() / float(sr) if sr > 0 else 0.0
+    except Exception:
+        return 0.0
+
+
+def log_tts_metrics(
+    mode: str,
+    voice_id: str,
+    fmt: str,
+    sr: int,
+    chars: int,
+    chunks: int,
+    audio_dur_s: float,
+    g2p_ms: float,
+    infer_ms: float,
+    transcode_ms: float,
+    ttfa_ms: float,
+    total_ms: float,
+) -> tuple[float, float]:
+    rtf = (total_ms / 1000.0) / audio_dur_s if audio_dur_s > 0 else 0.0
+    rtf_infer = (infer_ms / 1000.0) / audio_dur_s if audio_dur_s > 0 else 0.0
+    print(
+        f"[TTS] mode={mode} voice={voice_id} fmt={fmt} sr={sr} chars={chars} chunks={chunks} "
+        f"audio={audio_dur_s:.2f}s g2p={g2p_ms:.1f}ms infer={infer_ms:.1f}ms "
+        f"transcode={transcode_ms:.1f}ms ttfa={ttfa_ms:.1f}ms total={total_ms:.1f}ms "
+        f"rtf_infer={rtf_infer:.3f} rtf={rtf:.3f}",
+        flush=True,
+    )
+    return rtf, rtf_infer
 
 # =====================================================================
 # 1. CẤU HÌNH IMAGE CONTAINER DỰA TRÊN AUDIO.CPP DOCKER
@@ -25,14 +213,14 @@ def get_server_config():
         "host": "127.0.0.1",
         "port": 8080,
         "backend": "cpu",
-        "threads": 2,
+        "threads": 4,
         "models": [
             {
                 "id": "vieneu-v3-turbo",
                 "family": "vieneu_v3_turbo",
                 "path": "/app/models/VieNeu-TTS-v3-Turbo/model.gguf",
                 "task": "tts",
-                "mode": "offline",
+                "mode": "streaming",
                 "default_request_options": {
                     "reference_codes_file": "/app/voices/minh_quan_pro/ref_codes.txt",
                     "speaker_embedding_file": "/app/voices/minh_quan_pro/speaker.emb.txt",
@@ -72,7 +260,7 @@ def download_models_and_setup():
 
 
 image = (
-    modal.Image.from_registry("ghcr.io/0xshug0/audio.cpp:full-cpu", add_python="3.11")
+    modal.Image.from_registry(AUDIOCPP_IMAGE, add_python="3.11", force_build=FORCE_REBUILD_IMAGE)
     .dockerfile_commands("ENTRYPOINT []")
     .apt_install("curl", "ffmpeg", "ca-certificates")
     .pip_install(
@@ -176,7 +364,7 @@ def phonemize_vietnamese(text: str) -> str:
 # =====================================================================
 
 @app.cls(
-    cpu=1.0,
+    cpu=2.0,
     memory=2048,
     scaledown_window=60,
     secrets=_modal_secrets,
@@ -433,6 +621,7 @@ class AudioCppService:
                 "auth_enabled": auth_enabled,
                 "auth_provider": auth_provider,
                 "cors": "*",
+                "streaming": True,
                 "endpoints": ["/v1/models", "/v1/audio/voices", "/v1/audio/speech", "/v1/audio/phonemize"],
             }
 
@@ -478,10 +667,13 @@ class AudioCppService:
             if not text:
                 raise HTTPException(status_code=400, detail="Text input cannot be empty.")
 
+            t_start = time.perf_counter()
             voice_meta = resolve_voice_meta(req.voice)
+            voice_id = voice_meta.get("id", DEFAULT_VOICE) if voice_meta else DEFAULT_VOICE
 
             # Chuyển đổi text tiếng Việt tự nhiên sang chuỗi âm vị IPA
             ipa_text = phonemize_vietnamese(text)
+            g2p_ms = (time.perf_counter() - t_start) * 1000.0
 
             chunk_size = 512
             if req.max_chars and req.max_chars > 0:
@@ -520,13 +712,207 @@ class AudioCppService:
             if req.speed and abs(req.speed - 1.0) > 1e-3:
                 backend_payload["speed"] = req.speed
 
-
             accept_header = request.headers.get("accept", "").lower()
             is_sse = (req.stream_format == "sse") or ("text/event-stream" in accept_header)
+            is_audio_stream = (not is_sse) and (req.stream_format == "audio" or req.stream)
             target_sr = int(req.sample_rate or 24000)
             fmt = (req.response_format or "wav").lower()
+            can_true_stream_audio = is_audio_stream and fmt in ("pcm", "wav")
 
-            # Yêu cầu tải audio từ audio.cpp backend
+            # 1. True real-time SSE streaming từ audio.cpp (PR #1515)
+            if is_sse:
+                stream_payload = {
+                    **backend_payload,
+                    "stream": True,
+                    "stream_format": "audio",
+                    "response_format": "pcm",
+                }
+                client = httpx.AsyncClient(timeout=120.0)
+                try:
+                    req_obj = client.build_request(
+                        "POST", "http://127.0.0.1:8080/v1/audio/speech", json=stream_payload
+                    )
+                    resp = await client.send(req_obj, stream=True)
+                except Exception as e:
+                    await client.aclose()
+                    raise HTTPException(status_code=500, detail=f"Không thể kết nối đến audio.cpp server: {str(e)}")
+
+                if resp.status_code != 200:
+                    err_text = (await resp.aread()).decode("utf-8", errors="replace")
+                    await resp.aclose()
+                    await client.aclose()
+                    raise HTTPException(status_code=resp.status_code, detail=err_text)
+
+                async def sse_generator():
+                    converter = StreamPcmConverter(target_sr=target_sr, target_channels=1)
+                    input_tokens = max(1, len(text.split()))
+                    output_tokens = 0
+                    total_in_bytes = 0
+                    chunks = 0
+                    t_first_audio: Optional[float] = None
+                    try:
+                        async for raw_chunk in resp.aiter_raw():
+                            if not raw_chunk:
+                                continue
+                            total_in_bytes += len(raw_chunk)
+                            pcm_chunk = converter.process(raw_chunk)
+                            if not pcm_chunk:
+                                continue
+                            if t_first_audio is None:
+                                t_first_audio = time.perf_counter()
+                            chunks += 1
+                            b64_audio = base64.b64encode(pcm_chunk).decode("ascii")
+                            output_tokens += max(1, int(len(pcm_chunk) / max(1, target_sr // 50)))
+                            delta_payload = {
+                                "type": "speech.audio.delta",
+                                "audio": b64_audio,
+                            }
+                            yield f"event: speech.audio.delta\ndata: {json.dumps(delta_payload)}\n\n"
+
+                        total_ms = (time.perf_counter() - t_start) * 1000.0
+                        ttfa_ms = ((t_first_audio - t_start) * 1000.0) if t_first_audio is not None else total_ms
+                        audio_dur_s = total_in_bytes / float(BACKEND_PCM_BYTES_PER_SEC)
+                        infer_ms = max(0.0, total_ms - g2p_ms)
+                        rtf, _ = log_tts_metrics(
+                            mode="stream-sse",
+                            voice_id=voice_id,
+                            fmt="pcm",
+                            sr=target_sr,
+                            chars=len(text),
+                            chunks=chunks,
+                            audio_dur_s=audio_dur_s,
+                            g2p_ms=g2p_ms,
+                            infer_ms=infer_ms,
+                            transcode_ms=0.0,
+                            ttfa_ms=ttfa_ms,
+                            total_ms=total_ms,
+                        )
+                        done_payload = {
+                            "type": "speech.audio.done",
+                            "usage": {
+                                "input_tokens": input_tokens,
+                                "output_tokens": output_tokens,
+                                "total_tokens": input_tokens + output_tokens,
+                            },
+                            "timing": {
+                                "g2p_ms": round(g2p_ms, 1),
+                                "ttfa_ms": round(ttfa_ms, 1),
+                                "total_ms": round(total_ms, 1),
+                                "audio_duration_ms": round(audio_dur_s * 1000.0, 1),
+                                "rtf": round(rtf, 4),
+                                "chunks": chunks,
+                            },
+                        }
+                        yield f"event: speech.audio.done\ndata: {json.dumps(done_payload)}\n\n"
+                    finally:
+                        await resp.aclose()
+                        await client.aclose()
+
+                return StreamingResponse(
+                    sse_generator(),
+                    media_type="text/event-stream",
+                    headers={
+                        "Cache-Control": "no-cache",
+                        "Connection": "keep-alive",
+                        "X-Accel-Buffering": "no",
+                        "X-TTS-Mode": "streaming",
+                        "X-TTS-G2P-Ms": f"{g2p_ms:.1f}",
+                        "X-Audio-Sample-Rate": str(target_sr),
+                        "X-Audio-Channels": "1",
+                    },
+                )
+
+            # 2. True real-time raw audio streaming (PCM hoặc streaming WAV)
+            if can_true_stream_audio:
+                stream_payload = {
+                    **backend_payload,
+                    "stream": True,
+                    "stream_format": "audio",
+                    "response_format": "pcm",
+                }
+                client = httpx.AsyncClient(timeout=120.0)
+                try:
+                    req_obj = client.build_request(
+                        "POST", "http://127.0.0.1:8080/v1/audio/speech", json=stream_payload
+                    )
+                    resp = await client.send(req_obj, stream=True)
+                except Exception as e:
+                    await client.aclose()
+                    raise HTTPException(status_code=500, detail=f"Không thể kết nối đến audio.cpp server: {str(e)}")
+
+                if resp.status_code != 200:
+                    err_text = (await resp.aread()).decode("utf-8", errors="replace")
+                    await resp.aclose()
+                    await client.aclose()
+                    raise HTTPException(status_code=resp.status_code, detail=err_text)
+
+                out_sr = target_sr if fmt == "pcm" else BACKEND_PCM_SR
+                out_ch = 1 if fmt == "pcm" else BACKEND_PCM_CHANNELS
+                out_mime = "audio/pcm" if fmt == "pcm" else "audio/wav"
+
+                async def audio_stream_generator():
+                    converter = StreamPcmConverter(target_sr=target_sr, target_channels=1) if fmt == "pcm" else None
+                    total_in_bytes = 0
+                    chunks = 0
+                    t_first_audio: Optional[float] = None
+                    try:
+                        async for raw_chunk in resp.aiter_raw():
+                            if not raw_chunk:
+                                continue
+                            total_in_bytes += len(raw_chunk)
+                            if fmt == "pcm" and converter is not None:
+                                out_chunk = converter.process(raw_chunk)
+                                if not out_chunk:
+                                    continue
+                                if t_first_audio is None:
+                                    t_first_audio = time.perf_counter()
+                                chunks += 1
+                                yield out_chunk
+                            else:
+                                if t_first_audio is None:
+                                    t_first_audio = time.perf_counter()
+                                    chunks += 1
+                                    yield make_streaming_wav_header(BACKEND_PCM_SR, BACKEND_PCM_CHANNELS, 16) + raw_chunk
+                                else:
+                                    chunks += 1
+                                    yield raw_chunk
+                    finally:
+                        total_ms = (time.perf_counter() - t_start) * 1000.0
+                        ttfa_ms = ((t_first_audio - t_start) * 1000.0) if t_first_audio is not None else total_ms
+                        audio_dur_s = total_in_bytes / float(BACKEND_PCM_BYTES_PER_SEC)
+                        infer_ms = max(0.0, total_ms - g2p_ms)
+                        log_tts_metrics(
+                            mode=f"stream-{fmt}",
+                            voice_id=voice_id,
+                            fmt=fmt,
+                            sr=out_sr,
+                            chars=len(text),
+                            chunks=chunks,
+                            audio_dur_s=audio_dur_s,
+                            g2p_ms=g2p_ms,
+                            infer_ms=infer_ms,
+                            transcode_ms=0.0,
+                            ttfa_ms=ttfa_ms,
+                            total_ms=total_ms,
+                        )
+                        await resp.aclose()
+                        await client.aclose()
+
+                return StreamingResponse(
+                    audio_stream_generator(),
+                    media_type=out_mime,
+                    headers={
+                        "Cache-Control": "no-cache",
+                        "X-Accel-Buffering": "no",
+                        "X-TTS-Mode": "streaming",
+                        "X-TTS-G2P-Ms": f"{g2p_ms:.1f}",
+                        "X-Audio-Sample-Rate": str(out_sr),
+                        "X-Audio-Channels": str(out_ch),
+                    },
+                )
+
+            # 3. Chế độ buffered (WAV / MP3 / Opus / AAC / FLAC / non-streaming PCM)
+            t_infer_start = time.perf_counter()
             async with httpx.AsyncClient(timeout=120.0) as client:
                 try:
                     resp = await client.post("http://127.0.0.1:8080/v1/audio/speech", json=backend_payload)
@@ -537,59 +923,63 @@ class AudioCppService:
                     raise HTTPException(status_code=resp.status_code, detail=resp.text)
 
                 audio_bytes = resp.content
+            infer_ms = (time.perf_counter() - t_infer_start) * 1000.0
 
-            # 1. Trả về Server-Sent Events (SSE) theo chuẩn OpenAI / epub-to-audio
-            if is_sse:
-                pcm_bytes, _ = transcode_audio(audio_bytes, fmt="pcm", sample_rate=target_sr, channels=1)
+            audio_dur_s = get_wav_duration_seconds(audio_bytes)
+            if audio_dur_s <= 0.0:
+                try:
+                    audio_dur_s = float(resp.headers.get("X-AudioCPP-Audio-Duration-Ms", 0)) / 1000.0
+                except Exception:
+                    audio_dur_s = 0.0
 
-                def sse_generator():
-                    input_tokens = max(1, len(text.split()))
-                    output_tokens = 0
-                    chunk_size = target_sr * 2 // 5  # ~200ms mỗi chunk (9600 bytes ở 24kHz 16-bit mono)
-                    for i in range(0, len(pcm_bytes), chunk_size):
-                        chunk = pcm_bytes[i : i + chunk_size]
-                        if not chunk:
-                            continue
-                        b64_audio = base64.b64encode(chunk).decode("ascii")
-                        output_tokens += max(1, int(len(chunk) / (target_sr // 50)))
-                        delta_payload = {
-                            "type": "speech.audio.delta",
-                            "audio": b64_audio,
-                        }
-                        yield f"event: speech.audio.delta\ndata: {json.dumps(delta_payload)}\n\n"
-
-                    done_payload = {
-                        "type": "speech.audio.done",
-                        "usage": {
-                            "input_tokens": input_tokens,
-                            "output_tokens": output_tokens,
-                            "total_tokens": input_tokens + output_tokens,
-                        },
-                    }
-                    yield f"event: speech.audio.done\ndata: {json.dumps(done_payload)}\n\n"
-
-                return StreamingResponse(
-                    sse_generator(),
-                    media_type="text/event-stream",
-                    headers={
-                        "Cache-Control": "no-cache",
-                        "Connection": "keep-alive",
-                        "X-Accel-Buffering": "no",
-                    },
-                )
-
-            # 2. Trả về raw PCM nếu client yêu cầu response_format="pcm"
+            transcode_ms = 0.0
             if fmt == "pcm":
-                pcm_bytes, mime = transcode_audio(audio_bytes, fmt="pcm", sample_rate=target_sr, channels=1)
-                return Response(content=pcm_bytes, media_type=mime)
-
-            # 3. Trả về các định dạng đã nén khác (mp3, opus, aac, flac)
-            if fmt != "wav":
+                t_tc = time.perf_counter()
+                out_bytes, mime = transcode_audio(audio_bytes, fmt="pcm", sample_rate=target_sr, channels=1)
+                transcode_ms = (time.perf_counter() - t_tc) * 1000.0
+                out_sr = target_sr
+            elif fmt != "wav":
+                t_tc = time.perf_counter()
                 out_bytes, mime = transcode_audio(audio_bytes, fmt=fmt, sample_rate=target_sr)
-                return Response(content=out_bytes, media_type=mime)
+                transcode_ms = (time.perf_counter() - t_tc) * 1000.0
+                out_sr = target_sr
+            else:
+                out_bytes = audio_bytes
+                mime = "audio/wav"
+                out_sr = BACKEND_PCM_SR
 
-            # 4. Mặc định trả về WAV
-            return Response(content=audio_bytes, media_type="audio/wav")
+            total_ms = (time.perf_counter() - t_start) * 1000.0
+            ttfa_ms = total_ms
+            rtf, rtf_infer = log_tts_metrics(
+                mode="buffered",
+                voice_id=voice_id,
+                fmt=fmt,
+                sr=out_sr,
+                chars=len(text),
+                chunks=1,
+                audio_dur_s=audio_dur_s,
+                g2p_ms=g2p_ms,
+                infer_ms=infer_ms,
+                transcode_ms=transcode_ms,
+                ttfa_ms=ttfa_ms,
+                total_ms=total_ms,
+            )
+
+            return Response(
+                content=out_bytes,
+                media_type=mime,
+                headers={
+                    "X-TTS-Mode": "buffered",
+                    "X-TTS-G2P-Ms": f"{g2p_ms:.1f}",
+                    "X-TTS-Infer-Ms": f"{infer_ms:.1f}",
+                    "X-TTS-Transcode-Ms": f"{transcode_ms:.1f}",
+                    "X-TTS-TTFA-Ms": f"{ttfa_ms:.1f}",
+                    "X-TTS-Total-Ms": f"{total_ms:.1f}",
+                    "X-TTS-Audio-Duration-Ms": f"{audio_dur_s * 1000.0:.1f}",
+                    "X-TTS-RTF": f"{rtf:.4f}",
+                    "X-TTS-RTF-Infer": f"{rtf_infer:.4f}",
+                },
+            )
 
         web.include_router(v1_router)
         return web
