@@ -1,5 +1,6 @@
 import functools
 import json
+import os
 import re
 import subprocess
 import time
@@ -8,6 +9,11 @@ from pathlib import Path
 from typing import Literal, Optional
 
 import modal
+
+# Mặc định False để hỗ trợ CORS * từ trình duyệt web (OPTIONS preflight không bị chặn ở tầng Modal Proxy Auth)
+REQUIRE_PROXY_AUTH = os.environ.get("MODAL_REQUIRE_PROXY_AUTH", "false").lower() in ("true", "1", "yes")
+MODAL_SECRET_NAME = os.environ.get("MODAL_SECRET_NAME", "").strip()
+_modal_secrets = [modal.Secret.from_name(MODAL_SECRET_NAME)] if MODAL_SECRET_NAME else []
 
 # =====================================================================
 # 1. CẤU HÌNH IMAGE CONTAINER DỰA TRÊN AUDIO.CPP DOCKER
@@ -173,7 +179,7 @@ def phonemize_vietnamese(text: str) -> str:
     cpu=1.0,
     memory=2048,
     scaledown_window=60,
-    secrets=[],
+    secrets=_modal_secrets,
 )
 class AudioCppService:
     proc: Optional[subprocess.Popen] = None
@@ -225,28 +231,66 @@ class AudioCppService:
                 time.sleep(0.5)
             print("⚠️ Cảnh báo: audiocpp_server chưa phản hồi healthcheck kịp thời, tiếp tục tiến trình...")
 
-    @modal.asgi_app(requires_proxy_auth=True)
+    @modal.asgi_app(requires_proxy_auth=REQUIRE_PROXY_AUTH)
     def web_app(self):
         import base64
-        from fastapi import APIRouter, FastAPI, HTTPException, Request
+        import secrets
+        from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Security, status
         from fastapi.middleware.cors import CORSMiddleware
         from fastapi.responses import HTMLResponse, Response, StreamingResponse
+        from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
         import httpx
         from pydantic import BaseModel
 
         from webui import get_webui_html
 
-        web = FastAPI(title="VieNeu-TTS v3 Turbo (audio.cpp GGUF) OpenAI API", version="2.0.0")
+        web = FastAPI(
+            title="VieNeu-TTS v3 Turbo (audio.cpp GGUF) OpenAI API",
+            version="2.0.0",
+            description="Serverless OpenAI-compatible Text-To-Speech API on Modal with full CORS * support",
+        )
 
         web.add_middleware(
             CORSMiddleware,
             allow_origins=["*"],
+            allow_origin_regex=".*",
             allow_credentials=True,
             allow_methods=["*"],
             allow_headers=["*"],
+            expose_headers=["*"],
+            max_age=86400,
         )
 
-        v1_router = APIRouter(prefix="/v1")
+        @web.options("/{rest_of_path:path}")
+        async def preflight_options_handler(rest_of_path: str):
+            return Response(status_code=200)
+
+        EXPECTED_API_KEY = os.environ.get("API_KEY", "").strip()
+        security = HTTPBearer(auto_error=False)
+
+        def verify_api_key(credentials: Optional[HTTPAuthorizationCredentials] = Security(security)):
+            # Bỏ qua xác thực nội bộ nếu đã bật Modal Proxy Auth ở tầng Edge hoặc không cấu hình API_KEY
+            if REQUIRE_PROXY_AUTH or not EXPECTED_API_KEY:
+                return
+            if (
+                credentials is None
+                or credentials.scheme.lower() != "bearer"
+                or not secrets.compare_digest(credentials.credentials, EXPECTED_API_KEY)
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail={
+                        "error": {
+                            "message": "Incorrect API key provided. Pass 'Authorization: Bearer <API_KEY>'.",
+                            "type": "invalid_request_error",
+                            "param": None,
+                            "code": "invalid_api_key",
+                        }
+                    },
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+
+        v1_router = APIRouter(prefix="/v1", dependencies=[Depends(verify_api_key)])
 
         VOICES_DIR = Path("/app/voices")
         if not VOICES_DIR.exists() or not (VOICES_DIR / "manifest.json").exists():
@@ -368,18 +412,27 @@ class AudioCppService:
 
         @web.get("/ui", response_class=HTMLResponse)
         def ui_page():
-            return HTMLResponse(content=get_webui_html(api_key_enabled=False, default_voice=DEFAULT_VOICE))
+            return HTMLResponse(content=get_webui_html(api_key_enabled=bool(EXPECTED_API_KEY), default_voice=DEFAULT_VOICE))
 
         @web.get("/health")
         def health():
+            auth_enabled = bool(REQUIRE_PROXY_AUTH or EXPECTED_API_KEY)
+            if REQUIRE_PROXY_AUTH:
+                auth_provider = "Modal Proxy Auth"
+            elif EXPECTED_API_KEY:
+                auth_provider = "API Key (Bearer)"
+            else:
+                auth_provider = "None (Public CORS *)"
+
             return {
                 "status": "ok",
                 "engine": "audio.cpp C++ Runtime (GGUF)",
                 "model": "pnnbao-ump/VieNeu-TTS-v3-Turbo-GGUF",
                 "default_voice": DEFAULT_VOICE,
                 "total_voices": len(VOICE_LIST),
-                "auth_enabled": True,
-                "auth_provider": "Modal Proxy Auth",
+                "auth_enabled": auth_enabled,
+                "auth_provider": auth_provider,
+                "cors": "*",
                 "endpoints": ["/v1/models", "/v1/audio/voices", "/v1/audio/speech", "/v1/audio/phonemize"],
             }
 
@@ -387,7 +440,7 @@ class AudioCppService:
         def root(request: Request):
             accept = request.headers.get("accept", "").lower()
             if "text/html" in accept:
-                return HTMLResponse(content=get_webui_html(api_key_enabled=False, default_voice=DEFAULT_VOICE))
+                return HTMLResponse(content=get_webui_html(api_key_enabled=bool(EXPECTED_API_KEY), default_voice=DEFAULT_VOICE))
             return health()
 
         @v1_router.get("/models")

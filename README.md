@@ -47,8 +47,9 @@ Hệ thống sử dụng **trọng số GGUF chính thức từ tác giả Phạ
 - ⚡ **audio.cpp C++ Engine**: Chạy mô hình VieNeu-TTS v3 Turbo hoàn toàn bằng C++ thuần (dựa trên `ggml`), nạp model bằng `mmap` tức thì (<0.01s), không phụ thuộc PyTorch lúc inference.
 - 📦 **Trọng số GGUF Chính Thức (188 MB)**: Tải từ `pnnbao-ump/VieNeu-TTS-v3-Turbo` với Q8_0 talker backbone và Codec MOSS `f16` chất lượng cao (36.0 dB SNR, âm thanh 48 kHz trung thực, trong trẻo).
 - 🎙️ **25 Preset Giọng Đọc Đa Dạng**: Hỗ trợ đầy đủ 25 preset giọng chính thức qua 3 miền Bắc - Trung - Nam, mặc định là **Minh Quân Pro** (`minh_quan_pro`). Đổi giọng tức thì theo từng request mà không cần nạp lại model.
-- 🛡️ **Bảo mật Modal Proxy Auth**: Chặn mọi truy cập trái phép tại tầng Edge Network của Modal, ngăn ngừa đánh thức container và bảo vệ chi phí $0 khi bị quét cổng/spam.
-- 🖥️ **WebUI Nhúng Sẵn**: Giao diện người dùng trực quan, chọn 25 giọng theo vùng miền, nghe thử trực tiếp trong trình duyệt tại `/` hoặc `/ui`.
+- 🌐 **Hỗ trợ CORS \***: Hỗ trợ đầy đủ CORS wildcard cho mọi domain/origin, cho phép các ứng dụng trình duyệt (React, Vue, Flutter Web, NextChat, Open WebUI, localhost) gọi trực tiếp đến Modal API mà không bị lỗi CORS preflight.
+- 🛡️ **Bảo mật linh hoạt (API Key & Modal Proxy Auth)**: Mặc định mở CORS cho web, hỗ trợ xác thực qua API Key `Authorization: Bearer <API_KEY>` (FastAPI dependency không chặn preflight OPTIONS) hoặc tuỳ chọn Modal Edge Proxy Auth (`MODAL_REQUIRE_PROXY_AUTH=true`).
+- 🖥️ **WebUI Nhúng Sẵn**: Giao diện người dùng trực quan, chọn 25 giọng theo vùng miền, nghe thử trực tiếp trong trình duyệt tại `/` hoặc `/ui` mà không cần cài đặt thêm extension.
 - 🔄 **Tự động G2P (Phonemizer)**: Tích hợp proxy chuyển đổi văn bản tiếng Việt tự nhiên sang chuỗi âm vị IPA trong ~1-2ms qua `sea-g2p`.
 - 🔌 **Chuẩn OpenAI Compatible**: Hỗ trợ route `/v1/audio/speech`, `/v1/models`, `/v1/audio/voices` — tương thích trực tiếp với OpenAI SDK, Dify, NextChat, Open WebUI.
 - 🌊 **Streaming Audio**: Hỗ trợ truyền stream chunked WAV hoặc SSE theo chuẩn OpenAI Realtime.
@@ -57,34 +58,41 @@ Hệ thống sử dụng **trọng số GGUF chính thức từ tác giả Phạ
 
 ---
 
-## Cơ chế bảo mật Modal Proxy Auth
+## Cơ chế CORS & Bảo mật
 
-Ứng dụng sử dụng tính năng **Proxy Authentication** tích hợp sẵn của Modal (`requires_proxy_auth=True`):
+### 1. Hỗ trợ CORS * cho Web & Trình duyệt
+Ứng dụng được cấu hình `CORSMiddleware` đầy đủ:
+- `allow_origins=["*"]` và `allow_origin_regex=".*"`
+- `allow_credentials=True`
+- `allow_methods=["*"]`
+- `allow_headers=["*"]`
+- `expose_headers=["*"]`
+- Tự động phản hồi `200 OK` cho tất cả preflight `OPTIONS` request.
 
-```
-Request từ Internet
-       |
-       v
-+-----------------------------------+
-|     Modal Edge / Reverse Proxy    |
-|   (Kiểm tra Modal-Key & Secret)   |
-+-----------------------------------+
-       |
-       +---> [Không có Token hoặc Token SAI] 
-       |     ==> Chặn ngay lập tức với mã 401 Unauthorized.
-       |     ==> CONTAINER HOÀN TOÀN KHÔNG BỊ BẬT! Chi phí = $0.
-       |
-       +---> [Token ĐÚNG]
-             ==> Cho phép đi tiếp vào Container tính toán.
-```
+Nhờ đó, bạn có thể gọi API trực tiếp từ bất kỳ ứng dụng web nào (kể cả `http://localhost:3000` hay domain production) mà không gặp lỗi CORS.
 
-### Định dạng Bearer Token chuẩn OpenAI
-Modal hỗ trợ gộp **Token ID** (`wk-...`) và **Token Secret** (`ws-...`) thành một chuỗi duy nhất:
-```text
-Authorization: Bearer <Token_ID>.<Token_Secret>
-# Ví dụ: Authorization: Bearer wk-PpXKS75AJBSRao89B5kCNd.ws-535bYqsVWbYTzy3fF9VkTQ
-```
-Nhờ đó, bạn chỉ cần điền chuỗi `wk-xxx.ws-yyy` vào ô **API Key** của bất kỳ thư viện hay phần mềm nào hỗ trợ OpenAI (Dify, Open WebUI, Python OpenAI SDK...) là hệ thống sẽ hoạt động liền mạch!
+### 2. Các chế độ xác thực (Authentication Modes)
+
+Hệ thống hỗ trợ 3 mức cấu hình bảo mật linh hoạt:
+
+1. **Chế độ Mặc định (Public CORS \*)**:
+   - `REQUIRE_PROXY_AUTH=False` (mặc định) và không cấu hình `API_KEY`.
+   - Bất kỳ client nào cũng có thể gọi API hoặc mở WebUI tại `/ui` trực tiếp.
+
+2. **Chế độ API Key (Khuyến nghị cho Web)**:
+   - Cung cấp biến môi trường `API_KEY="my-secret-key"` (hoặc qua Modal Secret `MODAL_SECRET_NAME`).
+   - Các request gọi tới `/v1/*` bắt buộc phải kèm header:
+     ```text
+     Authorization: Bearer my-secret-key
+     ```
+   - **Đặc biệt:** Preflight `OPTIONS` requests vẫn được FastAPI chấp thuận `200 OK`, giúp CORS hoạt động hoàn hảo trên trình duyệt!
+
+3. **Chế độ Modal Edge Proxy Auth (Dành cho Backend-to-Backend)**:
+   - Khi deploy với `MODAL_REQUIRE_PROXY_AUTH=true`:
+     ```bash
+     MODAL_REQUIRE_PROXY_AUTH=true modal deploy modal_app.py
+     ```
+   - Modal Edge Reverse Proxy sẽ chặn các request không có Proxy Token (`wk-...ws-...`) ngay tại biên.
 
 ---
 
@@ -223,7 +231,7 @@ Máy ảo Oracle Cloud Free Tier (4 OCPU, 24 GB RAM ARM Ampere) chạy cực k�
 ### Trải nghiệm qua WebUI nhúng sẵn
 
 - Khi chạy Docker: Mở trình duyệt vào `http://localhost:8000/` hoặc `http://<ip-vps>:8000/ui`.
-- Khi chạy Modal: Do Modal Edge Proxy Auth yêu cầu Bearer token ở tầng HTTP, bạn có thể gửi token qua query/header hoặc dùng tiện ích ModHeader trên trình duyệt để thêm header `Authorization: Bearer <token>`.
+- Khi chạy Modal: Mở trực tiếp URL của Modal `https://<workspace>--vieneu-tts-v3-turbo-audiocppservice-web-app.modal.run/ui` trên trình duyệt. Nếu cấu hình `API_KEY`, bạn có thể nhập API Key trực tiếp vào ô trên giao diện.
 
 ### Health check (`/health`)
 

@@ -251,10 +251,19 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
+    allow_origin_regex=".*",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["*"],
+    max_age=86400,
 )
+
+
+@app.options("/{rest_of_path:path}")
+async def preflight_options_handler(rest_of_path: str):
+    return Response(status_code=200)
+
 
 security = HTTPBearer(auto_error=False)
 
@@ -299,6 +308,7 @@ def health():
         "total_voices": len(VOICE_LIST),
         "auth_enabled": bool(EXPECTED_API_KEY),
         "backend_url": BACKEND_URL,
+        "cors": "*",
         "endpoints": ["/v1/models", "/v1/audio/voices", "/v1/audio/speech", "/v1/audio/phonemize"],
     }
 
